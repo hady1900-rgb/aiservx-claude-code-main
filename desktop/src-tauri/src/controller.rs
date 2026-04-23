@@ -1300,6 +1300,33 @@ pub async fn run_codegen_envelope(
     history: Vec<UiMessage>,
     autonomous_confirm: bool,
 ) -> Result<AppliedEnvelope, String> {
+    // Terminal-lock / idempotency guard: only one envelope pipeline may
+    // run per process at a time. Concurrent invocations would each emit
+    // their own `codegen.envelope.*`, `guard.*`, `compiler.*`,
+    // `security.*`, and `run_cmd.*` events, spawn overlapping
+    // `ai:confirm_request` modals, and race the apply/execute block
+    // against each other — producing duplicate cycles and stale
+    // confirmations after a successful `runtime.ok` has already broken
+    // out of this function's loop. Mirrors the guard `start_goal`
+    // already holds around `run_tasks`; shares the same `goal_running`
+    // flag so `start_goal` and `run_codegen_envelope` cannot interleave.
+    {
+        let mut running = state.lock_goal_running();
+        if *running {
+            return Err("a codegen envelope is already running; cancel it first".into());
+        }
+        *running = true;
+    }
+    // RAII guard so the running flag always clears on every exit path
+    // (early return, panic, error).
+    struct EnvelopeRunningGuard<'a>(&'a AppState);
+    impl<'a> Drop for EnvelopeRunningGuard<'a> {
+        fn drop(&mut self) {
+            *self.0.lock_goal_running() = false;
+        }
+    }
+    let _envelope_running_guard = EnvelopeRunningGuard(&state);
+
     let (
         gate_enabled,
         max_compile_retries,
