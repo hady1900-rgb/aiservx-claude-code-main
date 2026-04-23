@@ -308,6 +308,24 @@ pub async fn prepare_scratch(
 /// `None` if nothing works — callers should treat that as
 /// `CompileOutcome::Skipped { reason: "no_toolchain" }` so users on
 /// JS-only / pre-tsc projects are not blocked.
+///
+/// Detection order, cheapest-first:
+///
+/// 1. **Bun** — if the project has a `bun.lock(b)` and `bun` is on
+///    PATH, `bun x tsc` is the fastest path (it reuses the Bun
+///    module resolver).
+/// 2. **Local `tsc` binary** — `node_modules/.bin/tsc` (or `.cmd`
+///    on Windows). Present whenever any package manager (npm / yarn
+///    / pnpm) has installed `typescript` into the workspace, even
+///    when the package is hoisted to a parent workspace root. We
+///    walk upward up to five levels to catch pnpm's
+///    `.pnpm`-strategy layouts and Yarn's nohoist configs.
+/// 3. **Local `typescript/` package dir** — fallback for rare
+///    layouts where the `.bin` shim is missing but the package dir
+///    is present (package managers in broken states).
+/// 4. **Global `tsc`** — last resort. Bypasses the project-pinned
+///    version; the controller logs a warning at the telemetry
+///    layer.
 pub async fn detect_toolchain(project_dir: &Path) -> Option<ToolchainKind> {
     // 1) Bun — cheapest and preferred.
     let is_bun_project = project_dir.join("bun.lock").is_file()
@@ -316,23 +334,70 @@ pub async fn detect_toolchain(project_dir: &Path) -> Option<ToolchainKind> {
         return Some(ToolchainKind::Bun);
     }
 
-    // 2) npx with a local `typescript` install.
-    let has_local_tsc = project_dir
-        .join("node_modules")
-        .join("typescript")
-        .is_dir();
-    if has_local_tsc && command_responds("npx", &["--version"]).await {
+    // 2) npx with a locally-installed `tsc`. We accept **either**:
+    //    - `node_modules/.bin/tsc[.cmd]` (the canonical shim every
+    //      package manager creates)
+    //    - `node_modules/typescript/` (fallback)
+    //    found in the project root **or** any ancestor directory up
+    //    to five levels up. This covers monorepos where `typescript`
+    //    is hoisted to the workspace root and pnpm's
+    //    `.pnpm`-strategy layouts.
+    if has_local_tsc_install(project_dir)
+        && command_responds("npx", &["--version"]).await
+    {
         return Some(ToolchainKind::Npx);
     }
 
-    // 3) Last resort: a global `tsc` on PATH. This bypasses the
-    //    project's pinned version, so the controller logs a warning
-    //    at the telemetry layer.
+    // 3) Last resort: a global `tsc` on PATH.
     if command_responds("tsc", &["--version"]).await {
         return Some(ToolchainKind::Global);
     }
 
     None
+}
+
+/// True if a project-local (or workspace-local) TypeScript install
+/// is reachable from `project_dir`. Walks upward up to five levels
+/// so workspace hoisting (Yarn / pnpm / npm workspaces) is handled
+/// transparently.
+fn has_local_tsc_install(project_dir: &Path) -> bool {
+    let mut cursor: Option<&Path> = Some(project_dir);
+    for _ in 0..5 {
+        let Some(dir) = cursor else { return false };
+        if has_tsc_in(dir) {
+            return true;
+        }
+        cursor = dir.parent();
+    }
+    false
+}
+
+/// Check a single candidate directory for any of the usual local-
+/// `tsc` markers.
+fn has_tsc_in(dir: &Path) -> bool {
+    let node_modules = dir.join("node_modules");
+    if !node_modules.is_dir() {
+        return false;
+    }
+
+    // Canonical shim — present whenever any package manager has
+    // installed `typescript` (either directly or transitively).
+    // `.cmd` and `.ps1` variants are Windows-only; the base shim is
+    // always there on every platform.
+    let bin = node_modules.join(".bin");
+    for name in ["tsc", "tsc.cmd", "tsc.ps1", "tsc.exe"] {
+        if bin.join(name).exists() {
+            return true;
+        }
+    }
+
+    // Fallback — the package dir itself. Rare, but covers broken
+    // install states where the `.bin` shim is missing.
+    if node_modules.join("typescript").is_dir() {
+        return true;
+    }
+
+    false
 }
 
 /// Run `tsc --noEmit` on the prepared scratch.
@@ -687,6 +752,7 @@ async fn symlink_best_effort(src: &Path, dst: &Path) {
 mod tests {
     use super::*;
     use crate::codegen_envelope::{CodegenEnvelope, EnvelopeFile};
+    use tempfile::tempdir;
 
     fn env_with_paths(paths: &[&str]) -> CodegenEnvelope {
         CodegenEnvelope {
@@ -734,6 +800,96 @@ mod tests {
     fn skip_policy_respects_no_ts() {
         let env = env_with_paths(&["index.html"]);
         assert_eq!(skip_policy(true, &env), Some("no_ts_files"));
+    }
+
+    // ------------------------------------------------------------------
+    // has_local_tsc_install — workspace-hoisted toolchain detection.
+    // These tests don't invoke `detect_toolchain` directly because that
+    // also probes the real PATH (bun / npx / tsc), which would make the
+    // test order-dependent on the host's toolchain. Instead we exercise
+    // the pure filesystem probe.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn has_tsc_finds_bin_shim_at_root() {
+        let td = tempdir().unwrap();
+        let bin = td.path().join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("tsc"), b"#!/bin/sh\n").unwrap();
+
+        assert!(has_local_tsc_install(td.path()));
+    }
+
+    #[test]
+    fn has_tsc_finds_package_dir_fallback() {
+        let td = tempdir().unwrap();
+        std::fs::create_dir_all(
+            td.path().join("node_modules").join("typescript"),
+        )
+        .unwrap();
+
+        assert!(has_local_tsc_install(td.path()));
+    }
+
+    #[test]
+    fn has_tsc_finds_workspace_hoisted_toolchain() {
+        // Layout:
+        //   root/node_modules/.bin/tsc            (hoisted)
+        //   root/packages/pkg-a/                   (project_dir)
+        let root = tempdir().unwrap();
+        let pkg_a = root.path().join("packages").join("pkg-a");
+        std::fs::create_dir_all(&pkg_a).unwrap();
+        let hoisted_bin = root.path().join("node_modules").join(".bin");
+        std::fs::create_dir_all(&hoisted_bin).unwrap();
+        std::fs::write(hoisted_bin.join("tsc"), b"#!/bin/sh\n").unwrap();
+
+        // The package has no local node_modules — the probe must walk
+        // up and find the hoisted shim.
+        assert!(!pkg_a.join("node_modules").exists());
+        assert!(has_local_tsc_install(&pkg_a));
+    }
+
+    #[test]
+    fn has_tsc_accepts_windows_cmd_shim() {
+        let td = tempdir().unwrap();
+        let bin = td.path().join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // Only the `.cmd` shim exists — Windows-only layout.
+        std::fs::write(bin.join("tsc.cmd"), b"@echo off\n").unwrap();
+
+        assert!(has_local_tsc_install(td.path()));
+    }
+
+    #[test]
+    fn has_tsc_returns_false_for_bare_project() {
+        let td = tempdir().unwrap();
+        // No node_modules anywhere — neither locally nor in any ancestor.
+        assert!(!has_local_tsc_install(td.path()));
+    }
+
+    #[test]
+    fn has_tsc_stops_walking_after_five_levels() {
+        // Very deeply-nested project: only the tempdir root has the
+        // hoisted shim. The probe is capped at 5 ancestors so a
+        // deeper nesting must not match — this keeps the probe O(1).
+        let root = tempdir().unwrap();
+        let deep = root
+            .path()
+            .join("a")
+            .join("b")
+            .join("c")
+            .join("d")
+            .join("e")
+            .join("f")
+            .join("g");
+        std::fs::create_dir_all(&deep).unwrap();
+        let hoisted_bin = root.path().join("node_modules").join(".bin");
+        std::fs::create_dir_all(&hoisted_bin).unwrap();
+        std::fs::write(hoisted_bin.join("tsc"), b"#!/bin/sh\n").unwrap();
+
+        // The hoisted shim is 7 levels above `deep`; the probe should
+        // not find it.
+        assert!(!has_local_tsc_install(&deep));
     }
 
     #[test]
