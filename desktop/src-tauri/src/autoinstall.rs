@@ -68,13 +68,36 @@ use std::path::Path;
 
 use serde::Serialize;
 use serde_json::json;
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 use crate::codegen_envelope::CodegenEnvelope;
 use crate::cancel::CancelToken;
 use crate::dependency_guard::{self, GuardOutcome};
+use crate::event_log;
 use crate::run_cmd_gate::{self, ExecutionStatus};
 use crate::AppState;
+
+/// Emit an `autoinstall.*` event through the P0 correlation layer so
+/// it picks up `turn_id` / `cycle_id` from `state.active_cycle` and
+/// is validated against the cycle FSM (post-terminal emits dropped).
+/// Always tags `phase = "autoinstall"`.
+fn emit_autoinstall(
+    app: &AppHandle,
+    state: &AppState,
+    label: &str,
+    status: &str,
+    extra: serde_json::Value,
+) {
+    event_log::emit_ai_step(
+        app,
+        &state.active_cycle,
+        "autoinstall",
+        label,
+        status,
+        Some("autoinstall"),
+        extra,
+    );
+}
 
 /// The four Node-ecosystem package managers we know how to drive.
 ///
@@ -333,15 +356,12 @@ pub async fn try_fix_forward(
 ) -> FixForwardResult {
     // ---- Pre-flight skips (no side effects) ----
     if !autoinstall_enabled {
-        let _ = app.emit(
-            "ai:step",
-            json!({
-                "role": "autoinstall",
-                "label": "autoinstall.skipped",
-                "status": "done",
-                "reason": "disabled",
-                "attempt": attempt,
-            }),
+        emit_autoinstall(
+            app,
+            state,
+            "autoinstall.skipped",
+            "done",
+            json!({ "reason": "disabled", "attempt": attempt }),
         );
         return FixForwardResult::NotResolved { reason: "disabled" };
     }
@@ -350,28 +370,22 @@ pub async fn try_fix_forward(
         // executor. Emit a distinct reason so users can tell the
         // difference between "autoinstall is off" and "autoinstall
         // wants to run but its substrate is off".
-        let _ = app.emit(
-            "ai:step",
-            json!({
-                "role": "autoinstall",
-                "label": "autoinstall.skipped",
-                "status": "done",
-                "reason": "execute_disabled",
-                "attempt": attempt,
-            }),
+        emit_autoinstall(
+            app,
+            state,
+            "autoinstall.skipped",
+            "done",
+            json!({ "reason": "execute_disabled", "attempt": attempt }),
         );
         return FixForwardResult::NotResolved { reason: "execute_disabled" };
     }
     if missing.is_empty() {
-        let _ = app.emit(
-            "ai:step",
-            json!({
-                "role": "autoinstall",
-                "label": "autoinstall.skipped",
-                "status": "done",
-                "reason": "no_missing",
-                "attempt": attempt,
-            }),
+        emit_autoinstall(
+            app,
+            state,
+            "autoinstall.skipped",
+            "done",
+            json!({ "reason": "no_missing", "attempt": attempt }),
         );
         return FixForwardResult::NotResolved { reason: "no_missing" };
     }
@@ -384,12 +398,12 @@ pub async fn try_fix_forward(
     if cmd.is_empty() {
         // Every miss got dropped as unsafe — defence in depth,
         // don't try to synthesise an install of nothing.
-        let _ = app.emit(
-            "ai:step",
+        emit_autoinstall(
+            app,
+            state,
+            "autoinstall.skipped",
+            "done",
             json!({
-                "role": "autoinstall",
-                "label": "autoinstall.skipped",
-                "status": "done",
                 "reason": "empty_after_sanitize",
                 "missing": missing,
                 "attempt": attempt,
@@ -398,12 +412,12 @@ pub async fn try_fix_forward(
         return FixForwardResult::NotResolved { reason: "empty_after_sanitize" };
     }
 
-    let _ = app.emit(
-        "ai:step",
+    emit_autoinstall(
+        app,
+        state,
+        "autoinstall.attempting",
+        "running",
         json!({
-            "role": "autoinstall",
-            "label": "autoinstall.attempting",
-            "status": "running",
             "pm": pm.as_str(),
             "cmd": cmd,
             "missing": missing,
@@ -433,12 +447,12 @@ pub async fn try_fix_forward(
     {
         Ok(r) => r,
         Err(e) => {
-            let _ = app.emit(
-                "ai:step",
+            emit_autoinstall(
+                app,
+                state,
+                "autoinstall.error",
+                "error",
                 json!({
-                    "role": "autoinstall",
-                    "label": "autoinstall.error",
-                    "status": "error",
                     "pm": pm.as_str(),
                     "cmd": cmd,
                     "error": e,
@@ -452,12 +466,12 @@ pub async fn try_fix_forward(
     // ---- Dispatch on the terminal execution status ----
     match exec.status {
         ExecutionStatus::Executed if exec.exit_code == 0 => {
-            let _ = app.emit(
-                "ai:step",
+            emit_autoinstall(
+                app,
+                state,
+                "autoinstall.ok",
+                "done",
                 json!({
-                    "role": "autoinstall",
-                    "label": "autoinstall.ok",
-                    "status": "done",
                     "pm": pm.as_str(),
                     "cmd": cmd,
                     "exit_code": exec.exit_code,
@@ -467,6 +481,7 @@ pub async fn try_fix_forward(
             );
             recheck_guard(
                 app,
+                state,
                 project_path,
                 envelope,
                 dep_guard_enabled,
@@ -481,12 +496,12 @@ pub async fn try_fix_forward(
         ExecutionStatus::Executed => {
             // Non-zero exit — install failed at runtime
             // (network, version conflict, registry error, etc).
-            let _ = app.emit(
-                "ai:step",
+            emit_autoinstall(
+                app,
+                state,
+                "autoinstall.failed",
+                "failed",
                 json!({
-                    "role": "autoinstall",
-                    "label": "autoinstall.failed",
-                    "status": "failed",
                     "pm": pm.as_str(),
                     "cmd": cmd,
                     "exit_code": exec.exit_code,
@@ -497,12 +512,12 @@ pub async fn try_fix_forward(
             FixForwardResult::NotResolved { reason: "install_failed" }
         }
         ExecutionStatus::RefusedDangerous => {
-            let _ = app.emit(
-                "ai:step",
+            emit_autoinstall(
+                app,
+                state,
+                "autoinstall.refused",
+                "blocked",
                 json!({
-                    "role": "autoinstall",
-                    "label": "autoinstall.refused",
-                    "status": "blocked",
                     "pm": pm.as_str(),
                     "cmd": cmd,
                     "reason": exec.reason,
@@ -512,12 +527,12 @@ pub async fn try_fix_forward(
             FixForwardResult::NotResolved { reason: "refused" }
         }
         ExecutionStatus::BlockedByPolicy => {
-            let _ = app.emit(
-                "ai:step",
+            emit_autoinstall(
+                app,
+                state,
+                "autoinstall.blocked",
+                "blocked",
                 json!({
-                    "role": "autoinstall",
-                    "label": "autoinstall.blocked",
-                    "status": "blocked",
                     "pm": pm.as_str(),
                     "cmd": cmd,
                     "reason": exec.reason,
@@ -527,12 +542,12 @@ pub async fn try_fix_forward(
             FixForwardResult::NotResolved { reason: "blocked" }
         }
         ExecutionStatus::UserDenied => {
-            let _ = app.emit(
-                "ai:step",
+            emit_autoinstall(
+                app,
+                state,
+                "autoinstall.user_denied",
+                "skipped",
                 json!({
-                    "role": "autoinstall",
-                    "label": "autoinstall.user_denied",
-                    "status": "skipped",
                     "pm": pm.as_str(),
                     "cmd": cmd,
                     "attempt": attempt,
@@ -541,12 +556,12 @@ pub async fn try_fix_forward(
             FixForwardResult::NotResolved { reason: "user_denied" }
         }
         ExecutionStatus::ConfirmTimedOut => {
-            let _ = app.emit(
-                "ai:step",
+            emit_autoinstall(
+                app,
+                state,
+                "autoinstall.confirm_timed_out",
+                "skipped",
                 json!({
-                    "role": "autoinstall",
-                    "label": "autoinstall.confirm_timed_out",
-                    "status": "skipped",
                     "pm": pm.as_str(),
                     "cmd": cmd,
                     "attempt": attempt,
@@ -559,12 +574,12 @@ pub async fn try_fix_forward(
             // run_cmd was empty or Phase 2.B was off (we already
             // guarded the latter above, so this is an empty-cmd
             // regression guard).
-            let _ = app.emit(
-                "ai:step",
+            emit_autoinstall(
+                app,
+                state,
+                "autoinstall.skipped",
+                "done",
                 json!({
-                    "role": "autoinstall",
-                    "label": "autoinstall.skipped",
-                    "status": "done",
                     "reason": exec.reason,
                     "pm": pm.as_str(),
                     "cmd": cmd,
@@ -586,6 +601,7 @@ pub async fn try_fix_forward(
 #[allow(clippy::too_many_arguments)]
 async fn recheck_guard(
     app: &AppHandle,
+    state: &AppState,
     project_path: &Path,
     envelope: &CodegenEnvelope,
     dep_guard_enabled: bool,
@@ -599,12 +615,12 @@ async fn recheck_guard(
         Ok(GuardOutcome::Ok { .. })
         | Ok(GuardOutcome::Skipped { .. })
         | Ok(GuardOutcome::Warned { .. }) => {
-            let _ = app.emit(
-                "ai:step",
+            emit_autoinstall(
+                app,
+                state,
+                "autoinstall.resolved",
+                "done",
                 json!({
-                    "role": "autoinstall",
-                    "label": "autoinstall.resolved",
-                    "status": "done",
                     "pm": pm.as_str(),
                     "cmd": cmd,
                     "installed": missing,
@@ -614,12 +630,12 @@ async fn recheck_guard(
             FixForwardResult::Resolved
         }
         Ok(GuardOutcome::Missing { missing: still_missing, .. }) => {
-            let _ = app.emit(
-                "ai:step",
+            emit_autoinstall(
+                app,
+                state,
+                "autoinstall.ok_but_unresolved",
+                "warning",
                 json!({
-                    "role": "autoinstall",
-                    "label": "autoinstall.ok_but_unresolved",
-                    "status": "warning",
                     "pm": pm.as_str(),
                     "cmd": cmd,
                     "still_missing": still_missing,
@@ -629,12 +645,12 @@ async fn recheck_guard(
             FixForwardResult::NotResolved { reason: "still_missing_after_install" }
         }
         Err(e) => {
-            let _ = app.emit(
-                "ai:step",
+            emit_autoinstall(
+                app,
+                state,
+                "autoinstall.error",
+                "error",
                 json!({
-                    "role": "autoinstall",
-                    "label": "autoinstall.error",
-                    "status": "error",
                     "pm": pm.as_str(),
                     "cmd": cmd,
                     "error": format!("guard re-check failed: {e}"),

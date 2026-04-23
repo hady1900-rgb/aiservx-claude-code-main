@@ -29,9 +29,10 @@
 //! is `true`. See `PROJECT_MEMORY.md §17` for the full lifecycle.
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use crate::cancel::CancelToken;
+use crate::event_log;
 use crate::security_gate::{self, Classification, SecurityClass};
 use crate::tools::{
     await_user_confirmation, emit_agent_line, run_cmd_impl, ConfirmOutcome, RunCmdResult,
@@ -310,21 +311,46 @@ fn snapshot_settings(state: &AppState) -> (String, String, bool, Vec<String>, u6
     )
 }
 
-/// Emit an `ai:step` event. Scoped to this module so the shape
-/// ({role: "execution", event: "run_cmd.*"}) is consistent across all
-/// Phase 2.B emissions and so tests in `#[cfg(test)]` can skip them
-/// by passing `None` for the app handle.
-fn emit_step(app: Option<&AppHandle>, event: &str, status: &str, payload: serde_json::Value) {
-    if let Some(app) = app {
-        let _ = app.emit(
-            "ai:step",
-            serde_json::json!({
-                "role": "execution",
-                "event": event,
-                "status": status,
-                "payload": payload,
-            }),
-        );
+/// Emit a `run_cmd.*` event with full P0 correlation metadata.
+///
+/// Routes through `event_log::emit_ai_step` when an `AppState` is
+/// available so the event picks up the currently-active `CycleCtx`
+/// (turn_id / cycle_id / phase) and is validated against the cycle
+/// FSM — post-terminal and duplicate `run_cmd.started` emits are
+/// dropped. When no `AppState` is threaded (the unit-test harness
+/// path), falls back to `emit_bare` which still produces a
+/// well-formed `{role, label, status, phase}` payload.
+///
+/// Shape change vs. the pre-P0 helper: the previous version emitted
+/// `{role, event, status, payload}` with detail fields nested under
+/// `payload`, which did **not** match the frontend's
+/// `PipelineStepEvent` contract (which reads `{role, label, status,
+/// ...extras}` at top level). This helper now emits the flat shape
+/// that matches the type — keeping run_cmd events renderable by the
+/// tiered pipeline UI.
+fn emit_step(
+    app: Option<&AppHandle>,
+    state: Option<&AppState>,
+    label: &str,
+    status: &str,
+    payload: serde_json::Value,
+) {
+    let Some(app) = app else { return };
+    match state {
+        Some(s) => {
+            event_log::emit_ai_step(
+                app,
+                &s.active_cycle,
+                "execution",
+                label,
+                status,
+                Some("exec"),
+                payload,
+            );
+        }
+        None => {
+            event_log::emit_bare(app, "execution", label, status, Some("exec"), payload);
+        }
     }
 }
 
@@ -392,6 +418,7 @@ pub async fn execute_run_cmd(
 
     emit_step(
         app,
+        state,
         "run_cmd.policy",
         "info",
         serde_json::json!({
@@ -433,6 +460,7 @@ pub async fn execute_run_cmd(
             };
             emit_step(
                 app,
+                state,
                 event,
                 status.event_status(),
                 serde_json::json!({
@@ -476,7 +504,8 @@ pub async fn execute_run_cmd(
                 "timeout_ms": timeout_ms,
             });
             emit_step(
-                app.into(),
+                Some(app),
+                Some(state),
                 "run_cmd.confirmation",
                 "pending",
                 serde_json::json!({
@@ -499,6 +528,7 @@ pub async fn execute_run_cmd(
                     let reason = format!("user denied `{cmd_trimmed}`");
                     emit_step(
                         Some(app),
+                        Some(state),
                         "run_cmd.user_denied",
                         "skipped",
                         serde_json::json!({ "cmd": cmd_trimmed }),
@@ -513,6 +543,7 @@ pub async fn execute_run_cmd(
                 ConfirmOutcome::TimedOut | ConfirmOutcome::Cancelled => {
                     emit_step(
                         Some(app),
+                        Some(state),
                         "run_cmd.user_denied",
                         "skipped",
                         serde_json::json!({
@@ -536,6 +567,7 @@ pub async fn execute_run_cmd(
     // existing in-production runner.
     emit_step(
         app,
+        state,
         "run_cmd.started",
         "running",
         serde_json::json!({
@@ -560,6 +592,7 @@ pub async fn execute_run_cmd(
             let duration_ms = start.elapsed().as_millis() as u64;
             emit_step(
                 app,
+                state,
                 "run_cmd.completed",
                 "error",
                 serde_json::json!({
@@ -577,6 +610,7 @@ pub async fn execute_run_cmd(
 
     emit_step(
         app,
+        state,
         "run_cmd.completed",
         if exit_code == 0 { "ok" } else { "error" },
         serde_json::json!({
