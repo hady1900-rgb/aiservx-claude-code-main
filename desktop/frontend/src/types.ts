@@ -290,13 +290,21 @@ export type StepEvent = {
  * discriminates by role membership.
  *
  * Emitted from:
- * - `controller.rs`  — guard / compiler / execution / runtime
+ * - `controller.rs`  — executor (envelope lifecycle + apply) / guard /
+ *                       compiler / security / execution / runtime
  * - `autoinstall.rs` — autoinstall
  * - `run_cmd_gate.rs`— execution (run_cmd.policy)
- * - `ai.rs`          — codegen envelope lifecycle (role="executor",
- *                       covered by the legacy channel)
+ * - `ai.rs`          — executor (codegen envelope lifecycle)
+ *
+ * `executor` covers the `codegen.envelope.request` / `…violation` /
+ * `…ok` / `…write` / `…applied` emits. Pre-P2 these were classified
+ * as "legacy channel" events and filtered out of the tiered renderer
+ * — but they carry the same `turn_id` / `cycle_id` / `phase`
+ * correlation metadata as every other pipeline event now, so there's
+ * no longer a reason to hide them from the tier view.
  */
 export type PipelineRole =
+  | "executor"
   | "guard"
   | "compiler"
   | "execution"
@@ -306,6 +314,7 @@ export type PipelineRole =
 
 export function isPipelineRole(role: unknown): role is PipelineRole {
   return (
+    role === "executor" ||
     role === "guard" ||
     role === "compiler" ||
     role === "execution" ||

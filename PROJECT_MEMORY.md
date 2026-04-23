@@ -3087,8 +3087,9 @@ owned by the existing chat transcript via `Chat.tsx`.
 
 | Role           | Tier     | Renderer               | Examples                                                   |
 |----------------|----------|------------------------|------------------------------------------------------------|
+| `executor`     | Tier 3   | `SystemAction` pill    | `codegen.envelope.request`, `.ok`, `.violation`, `.write`, `.applied` |
 | `guard`        | Tier 2   | `PipelineMessageList`  | `dependency.missing`, `dependency.ok`, `dependency.retry`  |
-| `compiler`     | Tier 2   | `PipelineMessageList`  | `compiler.ok`, `compiler.errors`, `compiler.retry`         |
+| `compiler`     | Tier 2   | `PipelineMessageList`  | `compiler.ok`, `compiler.errors`, `compiler.retry`, `compiler.promoted` |
 | `security`     | Tier 2   | `PipelineMessageList`  | `warning.bun_install`, `dangerous.rm_rf`, …                |
 | `autoinstall`  | Tier 3   | `SystemAction` pill    | `autoinstall.attempting`, `autoinstall.ok`, `.failed`, …   |
 | `execution`    | Tier 3   | `SystemAction` pill    | `run_cmd.started`, `run_cmd.completed`, `.confirmation`, … |
@@ -3096,8 +3097,15 @@ owned by the existing chat transcript via `Chat.tsx`.
 
 Type guard: `isPipelineRole(role)` in `types.ts`. Anything outside
 this set keeps flowing through the legacy `pushEvent` path in
-`App.tsx`, which preserves the existing planner / executor /
-reviewer bubble behaviour.
+`App.tsx`, which preserves the existing planner / reviewer bubble
+behaviour. Pre-P2 the `executor` role was filtered as "legacy
+channel" and hidden from the tiered renderer, but since P0-A's
+correlation metadata (`turn_id` / `cycle_id` / `phase`) covers
+every pipeline emit identically, there's no reason to hide the
+envelope lifecycle from the tier view. P2 adds `executor` to
+`PipelineRole` so `codegen.envelope.*` events render alongside
+the other pipeline events instead of only flowing into the
+chat bubble channel.
 
 ### §20.3 Pipeline store slice (`store.ts`)
 
