@@ -492,6 +492,36 @@ emitter cannot grow `events` beyond 500 entries.
   either — calling `run_codegen_envelope` while a goal is running (or
   vice-versa) is rejected immediately. Don't try to parallelise goals or
   envelopes in the controller without rethinking trace / breaker state.
+- **Event correlation (P0).** Every `ai:step` emitted from
+  `run_codegen_envelope` is enriched with three correlation fields —
+  `turn_id` (one UUID v4 per envelope invocation, spans the full retry
+  budget), `cycle_id` (one UUID v4 per retry iteration), and `phase`
+  (one of `guard`, `compiler`, `classify`, `exec`, `apply`,
+  `autoinstall`, `runtime`). The `attempt` field from earlier PRs is
+  preserved for UI compatibility. See `event_log.rs` for the full
+  contract. Events from legacy paths (`start_goal`, `run_chat_turn`)
+  intentionally do **not** carry correlation — the UI can distinguish
+  legacy vs envelope events by the presence of `turn_id`.
+- **4-state cycle FSM (P0).** One `CycleCtx` per retry iteration runs
+  `Idle → Planning → Executing → Validating → Terminal`. Repair-retry
+  from `Executing → Planning` is allowed within one cycle; any cycle
+  can be early-terminated. Sub-phases (`guard` / `compiler` /
+  `classify` / …) ride as event metadata rather than distinct FSM
+  states — this was an explicit architectural choice to avoid the
+  10-state explosion that the original sketch proposed. The validator
+  layer drops events after `Terminal` and duplicate
+  `run_cmd.started` emits for the same `(cycle_id, cmd)` — these
+  closed the two classes of anomalies surfaced by the real-pipeline
+  observation run (stale `autoinstall.ok` after `runtime.ok`, and
+  `run_cmd.started` firing 2–3× per command).
+- **`AppState.active_cycle`.** Sub-modules (`run_cmd_gate`,
+  `autoinstall`, `compiler_gate`, `dependency_guard`,
+  `runtime_validation`) pick up the current `CycleCtx` through this
+  `Mutex<Option<Arc<CycleCtx>>>` slot and route their `ai:step`
+  emits through `event_log::emit_ai_step`. When no cycle is active
+  (legacy paths, pre-loop emits), the helper falls back to
+  `emit_bare` so the event still reaches the UI — just without
+  correlation.
 - **Reviewer is optional but recommended.** Disabling it (in Settings)
   skips the `OK: / NEEDS_FIX:` path entirely — retries then become
   useless because they have no feedback to act on.

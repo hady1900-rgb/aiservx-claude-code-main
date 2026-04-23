@@ -12,7 +12,7 @@
 //! `src/` is a read-only research snapshot and is intentionally out of scope.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use tauri::Manager;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
@@ -26,6 +26,7 @@ mod codegen_envelope;
 mod compiler_gate;
 mod controller;
 mod dependency_guard;
+mod event_log;
 mod fs_ops;
 mod memory;
 mod project_scan;
@@ -63,6 +64,17 @@ pub struct AppState {
     /// `true` when a `start_goal` is currently in flight. Used by the
     /// controller as an idempotency guard against concurrent goal starts.
     pub goal_running: Mutex<bool>,
+    /// Currently-active envelope `CycleCtx`, if any. Set by
+    /// `run_codegen_envelope` at the top of each retry iteration and
+    /// cleared on loop exit (success, early return, error). Shared via
+    /// `Arc` so sub-modules (run_cmd_gate, autoinstall, compiler_gate,
+    /// dependency_guard, runtime_validation) can enrich their `ai:step`
+    /// emits with `turn_id` / `cycle_id` / `phase` correlation metadata
+    /// and have duplicate-started / post-terminal emits validated away.
+    /// A plain `std::sync::Mutex` is used because the lock is only held
+    /// for a microsecond-scale `clone()` of the inner `Arc` — never
+    /// across `.await`.
+    pub active_cycle: Mutex<Option<Arc<event_log::CycleCtx>>>,
     /// In-flight `run_cmd` confirmation requests: request_id -> oneshot sender.
     /// The AI tool loop awaits the receiver; the UI resolves it via
     /// `confirm_cmd`.
@@ -142,6 +154,7 @@ pub fn run() {
             cancelled: cancel::CancelToken::new(),
             goal_cancelled: cancel::CancelToken::new(),
             goal_running: Mutex::new(false),
+            active_cycle: Mutex::new(None),
             pending_confirms: AsyncMutex::new(HashMap::new()),
             terminal_pids: AsyncMutex::new(HashMap::new()),
         })
