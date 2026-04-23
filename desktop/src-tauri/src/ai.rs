@@ -1645,15 +1645,67 @@ pub(crate) async fn run_chat_turn(
 
                 let exec_result = match tc.function.name.as_str() {
                     "run_cmd" => {
-                        tools::execute_run_cmd_gated(
-                            &app,
-                            state,
-                            &project_dir,
-                            &args,
-                            &cancel,
-                            autonomous_confirm,
-                        )
-                        .await
+                        // Phase 2.B opt-in: when
+                        // `security_gate_execute_enabled` is on, route
+                        // the AI tool-loop `run_cmd` through the
+                        // classifier-driven gate so it emits the same
+                        // `run_cmd.*` `ai:step` events the envelope
+                        // path does. When off, the legacy
+                        // `deny_reason` + `should_prompt_run_cmd`
+                        // gate stays the single source of truth and
+                        // no new events are emitted.
+                        if settings.security_gate_execute_enabled {
+                            let cmd = args
+                                .get("cmd")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            match crate::run_cmd_gate::execute_run_cmd(
+                                Some(&app),
+                                Some(state),
+                                &project_dir,
+                                &cmd,
+                                Some(&cancel),
+                                Some(autonomous_confirm),
+                            )
+                            .await
+                            {
+                                Ok(exec) => {
+                                    let mut out = String::new();
+                                    if exec.status
+                                        == crate::run_cmd_gate::ExecutionStatus::Executed
+                                    {
+                                        out.push_str(&format!("exit {}\n", exec.exit_code));
+                                        if !exec.stdout_tail.is_empty() {
+                                            out.push_str("--- stdout ---\n");
+                                            out.push_str(&exec.stdout_tail);
+                                            if !exec.stdout_tail.ends_with('\n') {
+                                                out.push('\n');
+                                            }
+                                        }
+                                        if !exec.stderr_tail.is_empty() {
+                                            out.push_str("--- stderr ---\n");
+                                            out.push_str(&exec.stderr_tail);
+                                        }
+                                    } else {
+                                        out.push_str(&format!("refused: {}", exec.reason));
+                                    }
+                                    Ok((out, None, tools::ToolEffect::default()))
+                                }
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            tools::execute_run_cmd_gated(
+                                &app,
+                                state,
+                                &project_dir,
+                                &args,
+                                &cancel,
+                                autonomous_confirm,
+                            )
+                            .await
+                        }
                     }
                     other => {
                         tools::execute_safe(
