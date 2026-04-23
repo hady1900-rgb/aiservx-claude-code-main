@@ -26,6 +26,7 @@ use crate::autoinstall::{self, FixForwardResult};
 use crate::codegen_envelope::{CodegenEnvelope, EnvelopeFile};
 use crate::compiler_gate::{self, CompileOutcome};
 use crate::dependency_guard::{self, GuardOutcome};
+use crate::event_log::{self, CycleState};
 use crate::fs_ops;
 use crate::project_scan;
 use crate::run_cmd_gate;
@@ -1318,14 +1319,25 @@ pub async fn run_codegen_envelope(
         *running = true;
     }
     // RAII guard so the running flag always clears on every exit path
-    // (early return, panic, error).
+    // (early return, panic, error). Also clears the active-cycle slot
+    // so a panic or early-return cannot leave a stale `CycleCtx` in
+    // `AppState` that the next envelope run would inherit.
     struct EnvelopeRunningGuard<'a>(&'a AppState);
     impl<'a> Drop for EnvelopeRunningGuard<'a> {
         fn drop(&mut self) {
             *self.0.lock_goal_running() = false;
+            if let Ok(mut slot) = self.0.active_cycle.lock() {
+                *slot = None;
+            }
         }
     }
     let _envelope_running_guard = EnvelopeRunningGuard(&state);
+
+    // One `turn_id` per invocation; threaded into every cycle so the
+    // UI / tracing layer can collate events from the same envelope
+    // request across retries. See `event_log::CycleCtx` for the full
+    // correlation + FSM contract.
+    let turn_id = event_log::new_turn_id();
 
     let (
         gate_enabled,
@@ -1367,6 +1379,20 @@ pub async fn run_codegen_envelope(
     let mut applied_result: Option<AppliedEnvelope> = None;
 
     for attempt in 0..max_attempts {
+        // One `CycleCtx` per retry iteration. Holds the per-cycle FSM
+        // (Idle → Planning → Executing → Validating → Terminal) and
+        // the `seen_started` set used to drop duplicate
+        // `run_cmd.started` emits. Published into `AppState.active_cycle`
+        // so sub-modules (`run_cmd_gate`, `autoinstall`,
+        // `compiler_gate`, `dependency_guard`, `runtime_validation`)
+        // can emit correlated `ai:step` events via
+        // `event_log::emit_ai_step` without signature churn.
+        let cycle = std::sync::Arc::new(event_log::CycleCtx::new(turn_id.clone(), attempt));
+        cycle.transition(CycleState::Planning);
+        if let Ok(mut slot) = state.active_cycle.lock() {
+            *slot = Some(cycle.clone());
+        }
+
         // Envelope chosen for this iteration, set when the dep-guard
         // + compile gate both pass (or cleanly skip). `None` means
         // the iteration already `continue`d to the next attempt via
@@ -1402,67 +1428,62 @@ pub async fn run_codegen_envelope(
                 // Guard must never be the reason a compile refuses
                 // to start — fall back to Skipped and emit a
                 // diagnostic rather than bubbling the error.
-                let _ = app.emit(
-                    "ai:step",
-                    json!({
-                        "role": "guard",
-                        "label": "dependency.error",
-                        "status": "warning",
-                        "reason": e,
-                        "attempt": attempt,
-                    }),
+                event_log::emit_ai_step(
+                    &app,
+                    &state.active_cycle,
+                    "guard",
+                    "dependency.error",
+                    "warning",
+                    Some("guard"),
+                    json!({ "reason": e }),
                 );
                 GuardOutcome::Skipped { reason: "internal_error" }
             }
         };
         match &guard_outcome {
             GuardOutcome::Ok { resolved } => {
-                let _ = app.emit(
-                    "ai:step",
-                    json!({
-                        "role": "guard",
-                        "label": "dependency.ok",
-                        "status": "done",
-                        "attempt": attempt,
-                        "resolved_count": resolved.len(),
-                    }),
+                event_log::emit_ai_step(
+                    &app,
+                    &state.active_cycle,
+                    "guard",
+                    "dependency.ok",
+                    "done",
+                    Some("guard"),
+                    json!({ "resolved_count": resolved.len() }),
                 );
             }
             GuardOutcome::Skipped { reason } => {
-                let _ = app.emit(
-                    "ai:step",
-                    json!({
-                        "role": "guard",
-                        "label": "dependency.skipped",
-                        "status": "done",
-                        "reason": reason,
-                        "attempt": attempt,
-                    }),
+                event_log::emit_ai_step(
+                    &app,
+                    &state.active_cycle,
+                    "guard",
+                    "dependency.skipped",
+                    "done",
+                    Some("guard"),
+                    json!({ "reason": reason }),
                 );
             }
             GuardOutcome::Warned { missing, .. } => {
-                let _ = app.emit(
-                    "ai:step",
-                    json!({
-                        "role": "guard",
-                        "label": "dependency.warned",
-                        "status": "warning",
-                        "attempt": attempt,
-                        "missing": missing,
-                    }),
+                event_log::emit_ai_step(
+                    &app,
+                    &state.active_cycle,
+                    "guard",
+                    "dependency.warned",
+                    "warning",
+                    Some("guard"),
+                    json!({ "missing": missing }),
                 );
             }
             GuardOutcome::Missing { missing, .. } => {
                 let feedback = dependency_guard::missing_to_feedback(&guard_outcome);
-                let _ = app.emit(
-                    "ai:step",
-                    json!({
-                        "role": "guard",
-                        "label": "dependency.missing",
-                        "status": "failed",
-                        "attempt": attempt,
-                        "missing": missing,
-                    }),
+                event_log::emit_ai_step(
+                    &app,
+                    &state.active_cycle,
+                    "guard",
+                    "dependency.missing",
+                    "failed",
+                    Some("guard"),
+                    json!({ "missing": missing }),
                 );
 
                 // ---- Phase 2.C fix-forward auto-install ----
@@ -1526,13 +1547,15 @@ pub async fn run_codegen_envelope(
                         FixForwardResult::NotResolved { reason } => *reason,
                         FixForwardResult::Resolved => "resolved", // unreachable
                     };
-                    let _ = app.emit(
-                        "ai:step",
+                    event_log::emit_ai_step(
+                        &app,
+                        &state.active_cycle,
+                        "guard",
+                        "dependency.retry",
+                        "running",
+                        Some("guard"),
                         json!({
-                            "role": "guard",
-                            "label": "dependency.retry",
-                            "status": "running",
-                            "attempt": attempt + 1,
+                            "next_attempt": attempt + 1,
                             "max_attempts": max_attempts,
                             "autoinstall_reason": retry_reason,
                         }),
@@ -1549,15 +1572,14 @@ pub async fn run_codegen_envelope(
         // ---- end Phase 1.C dependency guard ----
 
         if let Some(reason) = compiler_gate::skip_policy(gate_enabled, &turn.envelope) {
-            let _ = app.emit(
-                "ai:step",
-                json!({
-                    "role": "compiler",
-                    "label": "compiler.skipped",
-                    "status": "done",
-                    "reason": reason,
-                    "attempt": attempt,
-                }),
+            event_log::emit_ai_step(
+                &app,
+                &state.active_cycle,
+                "compiler",
+                "compiler.skipped",
+                "done",
+                Some("compiler"),
+                json!({ "reason": reason }),
             );
             envelope_for_apply = Some(turn.envelope);
         } else {
@@ -1565,25 +1587,26 @@ pub async fn run_codegen_envelope(
             let scratch = match compiler_gate::prepare_scratch(&project_dir, &turn.envelope).await {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = app.emit(
-                        "ai:step",
-                        json!({
-                            "role": "compiler",
-                            "label": "compiler.scratch_failed",
-                            "status": "failed",
-                            "reason": e,
-                        }),
+                    event_log::emit_ai_step(
+                        &app,
+                        &state.active_cycle,
+                        "compiler",
+                        "compiler.scratch_failed",
+                        "failed",
+                        Some("compiler"),
+                        json!({ "reason": e }),
                     );
                     return Err(format!("compiler gate could not prepare scratch: {e}"));
                 }
             };
-            let _ = app.emit(
-                "ai:step",
+            event_log::emit_ai_step(
+                &app,
+                &state.active_cycle,
+                "compiler",
+                "compiler.scratch_ready",
+                "running",
+                Some("compiler"),
                 json!({
-                    "role": "compiler",
-                    "label": "compiler.scratch_ready",
-                    "status": "running",
-                    "attempt": attempt,
                     "uuid": scratch.uuid,
                     "dir": scratch.dir.display().to_string(),
                 }),
@@ -1593,15 +1616,14 @@ pub async fn run_codegen_envelope(
             let toolchain_opt = compiler_gate::detect_toolchain(project_path).await;
 
             if toolchain_opt.is_none() {
-                let _ = app.emit(
-                    "ai:step",
-                    json!({
-                        "role": "compiler",
-                        "label": "compiler.skipped",
-                        "status": "done",
-                        "reason": "no_toolchain",
-                        "attempt": attempt,
-                    }),
+                event_log::emit_ai_step(
+                    &app,
+                    &state.active_cycle,
+                    "compiler",
+                    "compiler.skipped",
+                    "done",
+                    Some("compiler"),
+                    json!({ "reason": "no_toolchain" }),
                 );
                 // Best-effort cleanup, then promote anyway. This matches
                 // the skip_policy contract — the user has no tsc
@@ -1610,13 +1632,14 @@ pub async fn run_codegen_envelope(
                 envelope_for_apply = Some(turn.envelope);
             } else {
                 let toolchain = toolchain_opt.expect("checked is_none above");
-                let _ = app.emit(
-                    "ai:step",
+                event_log::emit_ai_step(
+                    &app,
+                    &state.active_cycle,
+                    "compiler",
+                    "compiler.running",
+                    "running",
+                    Some("compiler"),
                     json!({
-                        "role": "compiler",
-                        "label": "compiler.running",
-                        "status": "running",
-                        "attempt": attempt,
                         "toolchain": toolchain.as_str(),
                         "timeout_secs": tsc_timeout_secs,
                     }),
@@ -1626,15 +1649,14 @@ pub async fn run_codegen_envelope(
 
                 match outcome {
                     CompileOutcome::Ok { .. } => {
-                        let _ = app.emit(
-                            "ai:step",
-                            json!({
-                                "role": "compiler",
-                                "label": "compiler.ok",
-                                "status": "done",
-                                "attempt": attempt,
-                                "toolchain": toolchain.as_str(),
-                            }),
+                        event_log::emit_ai_step(
+                            &app,
+                            &state.active_cycle,
+                            "compiler",
+                            "compiler.ok",
+                            "done",
+                            Some("compiler"),
+                            json!({ "toolchain": toolchain.as_str() }),
                         );
                         let _ = scratch.cleanup().await;
                         envelope_for_apply = Some(turn.envelope);
@@ -1643,13 +1665,14 @@ pub async fn run_codegen_envelope(
                         toolchain: tc,
                         after_secs,
                     } => {
-                        let _ = app.emit(
-                            "ai:step",
+                        event_log::emit_ai_step(
+                            &app,
+                            &state.active_cycle,
+                            "compiler",
+                            "compiler.timeout",
+                            "failed",
+                            Some("compiler"),
                             json!({
-                                "role": "compiler",
-                                "label": "compiler.timeout",
-                                "status": "failed",
-                                "attempt": attempt,
                                 "toolchain": tc.as_str(),
                                 "after_secs": after_secs,
                             }),
@@ -1666,13 +1689,14 @@ pub async fn run_codegen_envelope(
                     } => {
                         compiler_gate::rewrite_paths_relative(&mut diagnostics, &scratch.uuid);
                         let feedback = compiler_gate::diagnostics_to_feedback(&diagnostics);
-                        let _ = app.emit(
-                            "ai:step",
+                        event_log::emit_ai_step(
+                            &app,
+                            &state.active_cycle,
+                            "compiler",
+                            "compiler.errors",
+                            "failed",
+                            Some("compiler"),
                             json!({
-                                "role": "compiler",
-                                "label": "compiler.errors",
-                                "status": "failed",
-                                "attempt": attempt,
                                 "toolchain": tc.as_str(),
                                 "diagnostic_count": diagnostics.len(),
                                 "diagnostics": diagnostics,
@@ -1692,13 +1716,19 @@ pub async fn run_codegen_envelope(
                                 attempt + 1,
                             ));
                         }
-                        let _ = app.emit(
-                            "ai:step",
+                        // Repair-retry: bounce back to Planning so the
+                        // per-cycle FSM reflects that we're regenerating
+                        // the envelope (NOT yet executing).
+                        cycle.transition(CycleState::Planning);
+                        event_log::emit_ai_step(
+                            &app,
+                            &state.active_cycle,
+                            "compiler",
+                            "compiler.retry",
+                            "running",
+                            Some("compiler"),
                             json!({
-                                "role": "compiler",
-                                "label": "compiler.retry",
-                                "status": "running",
-                                "attempt": attempt + 1,
+                                "next_attempt": attempt + 1,
                                 "max_attempts": max_attempts,
                             }),
                         );
@@ -1730,13 +1760,18 @@ pub async fn run_codegen_envelope(
                 result.failed.len() + result.applied.len()
             ));
         }
-        let _ = app.emit(
-            "ai:step",
+        // Envelope has passed every gate — advance FSM to Executing
+        // before emitting the promotion event so downstream emits land
+        // with the correct state.
+        cycle.transition(CycleState::Executing);
+        event_log::emit_ai_step(
+            &app,
+            &state.active_cycle,
+            "compiler",
+            "compiler.promoted",
+            "done",
+            Some("apply"),
             json!({
-                "role": "compiler",
-                "label": "compiler.promoted",
-                "status": "done",
-                "attempt": attempt,
                 "files": result.applied.len(),
                 "run_cmd": result.run_cmd,
             }),
@@ -1761,12 +1796,15 @@ pub async fn run_codegen_envelope(
         if security_gate_enabled {
             if let Some(cmd) = result.run_cmd.clone() {
                 let classification = security_gate::classify(&cmd);
-                let _ = app.emit(
-                    "ai:step",
+                let status = classification.class.as_event_status().to_string();
+                event_log::emit_ai_step(
+                    &app,
+                    &state.active_cycle,
+                    "security",
+                    "security.classified",
+                    &status,
+                    Some("classify"),
                     json!({
-                        "role": "security",
-                        "label": "security.classified",
-                        "status": classification.class.as_event_status(),
                         "class": classification.class,
                         "reason": classification.reason,
                         "matched_rule": classification.matched_rule,
@@ -1805,12 +1843,14 @@ pub async fn run_codegen_envelope(
                             // the files are already on disk and the
                             // user can retry the command manually
                             // from the terminal panel.
-                            let _ = app.emit(
-                                "ai:step",
+                            event_log::emit_ai_step(
+                                &app,
+                                &state.active_cycle,
+                                "execution",
+                                "run_cmd.error",
+                                "error",
+                                Some("exec"),
                                 json!({
-                                    "role": "execution",
-                                    "label": "run_cmd.error",
-                                    "status": "error",
                                     "error": e,
                                     "cmd": cmd,
                                 }),
@@ -1839,31 +1879,40 @@ pub async fn run_codegen_envelope(
                 exit_code,
                 duration_ms,
             } => {
-                let _ = app.emit(
-                    "ai:step",
+                cycle.transition(CycleState::Validating);
+                event_log::emit_ai_step(
+                    &app,
+                    &state.active_cycle,
+                    "runtime",
+                    "runtime.ok",
+                    "done",
+                    Some("runtime"),
                     json!({
-                        "role": "runtime",
-                        "label": "runtime.ok",
-                        "status": "done",
-                        "attempt": attempt,
                         "exit_code": exit_code,
                         "duration_ms": duration_ms,
                     }),
                 );
+                // §V.3 success — lock this cycle to TERMINAL so any
+                // stray downstream emit (e.g. a lingering child-reader
+                // task, a delayed confirm-reject callback) is dropped
+                // by the event validator rather than corrupting UI
+                // state after we've already broken out of the loop.
+                cycle.transition(CycleState::Terminal);
                 applied_result = Some(result);
                 break;
             }
             RuntimeOutcome::Skipped { reason } => {
-                let _ = app.emit(
-                    "ai:step",
-                    json!({
-                        "role": "runtime",
-                        "label": "runtime.skipped",
-                        "status": "skipped",
-                        "attempt": attempt,
-                        "reason": reason,
-                    }),
+                cycle.transition(CycleState::Validating);
+                event_log::emit_ai_step(
+                    &app,
+                    &state.active_cycle,
+                    "runtime",
+                    "runtime.skipped",
+                    "skipped",
+                    Some("runtime"),
+                    json!({ "reason": reason }),
                 );
+                cycle.transition(CycleState::Terminal);
                 applied_result = Some(result);
                 break;
             }
@@ -1873,13 +1922,15 @@ pub async fn run_codegen_envelope(
                 stdout_tail,
                 duration_ms,
             } => {
-                let _ = app.emit(
-                    "ai:step",
+                cycle.transition(CycleState::Validating);
+                event_log::emit_ai_step(
+                    &app,
+                    &state.active_cycle,
+                    "runtime",
+                    "runtime.errors",
+                    "failed",
+                    Some("runtime"),
                     json!({
-                        "role": "runtime",
-                        "label": "runtime.errors",
-                        "status": "failed",
-                        "attempt": attempt,
                         "exit_code": exit_code,
                         "duration_ms": duration_ms,
                         "stderr_tail": stderr_tail,
@@ -1887,17 +1938,19 @@ pub async fn run_codegen_envelope(
                     }),
                 );
                 if attempt + 1 >= max_attempts {
-                    let _ = app.emit(
-                        "ai:step",
+                    event_log::emit_ai_step(
+                        &app,
+                        &state.active_cycle,
+                        "runtime",
+                        "runtime.exhausted",
+                        "failed",
+                        Some("runtime"),
                         json!({
-                            "role": "runtime",
-                            "label": "runtime.exhausted",
-                            "status": "failed",
-                            "attempt": attempt,
                             "max_attempts": max_attempts,
                             "exit_code": exit_code,
                         }),
                     );
+                    cycle.transition(CycleState::Terminal);
                     warn!(
                         "runtime validation exhausted retries after {} attempt(s); stderr tail: {}",
                         attempt + 1,
@@ -1909,16 +1962,23 @@ pub async fn run_codegen_envelope(
                         truncate_for_log(&stderr_tail)
                     ));
                 }
-                let _ = app.emit(
-                    "ai:step",
+                event_log::emit_ai_step(
+                    &app,
+                    &state.active_cycle,
+                    "runtime",
+                    "runtime.retry",
+                    "running",
+                    Some("runtime"),
                     json!({
-                        "role": "runtime",
-                        "label": "runtime.retry",
-                        "status": "running",
-                        "attempt": attempt + 1,
+                        "next_attempt": attempt + 1,
                         "max_attempts": max_attempts,
                     }),
                 );
+                // This cycle is retiring; the next loop iteration will
+                // mint a fresh CycleCtx. Seal the current one so any
+                // late emits (e.g. orphaned autoinstall events from
+                // this iteration's child tasks) are dropped.
+                cycle.transition(CycleState::Terminal);
                 last_diagnostics = Some(stderr_tail.clone());
                 current_request = runtime_validation::build_reprompt(
                     &original_request,
