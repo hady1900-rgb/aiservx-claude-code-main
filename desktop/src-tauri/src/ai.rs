@@ -43,6 +43,7 @@ use tracing::warn;
 
 use crate::cancel::CancelToken;
 use crate::codegen_envelope::{self, CodegenEnvelope};
+use crate::event_log;
 use crate::settings::ProviderMode;
 use crate::{memory, tools, AppState, Settings};
 
@@ -1997,13 +1998,20 @@ pub(crate) async fn run_codegen_envelope_turn(
     // guidance has to ride on the user turn.
     let framed = format!("{CODEGEN_ENVELOPE_PROMPT}\n\nUSER REQUEST:\n{user_request}");
 
-    let _ = app.emit(
-        "ai:step",
-        json!({
-            "role": "executor",
-            "label": "codegen.envelope.request",
-            "status": "running",
-        }),
+    // Correlated emit: the caller (`controller::run_codegen_envelope`)
+    // installs the per-attempt `CycleCtx` into `state.active_cycle`
+    // before invoking this function, so `emit_ai_step` attaches
+    // `turn_id` / `cycle_id` / `attempt` to every envelope-lifecycle
+    // event. Pre-P0-C these sites used raw `app.emit("ai:step", ...)`
+    // and leaked uncorrelated events onto the frontend.
+    event_log::emit_ai_step(
+        &app,
+        &state.active_cycle,
+        "executor",
+        "codegen.envelope.request",
+        "running",
+        None,
+        json!({}),
     );
 
     let first = run_chat_turn(
@@ -2019,14 +2027,14 @@ pub(crate) async fn run_codegen_envelope_turn(
 
     match codegen_envelope::parse_and_validate(&first.assistant) {
         Ok(envelope) => {
-            let _ = app.emit(
-                "ai:step",
-                json!({
-                    "role": "executor",
-                    "label": "codegen.envelope.ok",
-                    "status": "done",
-                    "files": envelope.files.len(),
-                }),
+            event_log::emit_ai_step(
+                &app,
+                &state.active_cycle,
+                "executor",
+                "codegen.envelope.ok",
+                "done",
+                None,
+                json!({ "files": envelope.files.len() }),
             );
             Ok(CodegenEnvelopeTurn {
                 envelope,
@@ -2040,14 +2048,14 @@ pub(crate) async fn run_codegen_envelope_turn(
                 "codegen envelope violated schema on first attempt: {}",
                 truncate(&feedback, 400)
             );
-            let _ = app.emit(
-                "ai:step",
-                json!({
-                    "role": "executor",
-                    "label": "codegen.envelope.violation",
-                    "status": "failed",
-                    "feedback": feedback,
-                }),
+            event_log::emit_ai_step(
+                &app,
+                &state.active_cycle,
+                "executor",
+                "codegen.envelope.violation",
+                "failed",
+                None,
+                json!({ "feedback": feedback }),
             );
             // Single repair attempt. More aggressive retry is the job
             // of the outer self-heal loop (compile gate, PR-B).
@@ -2056,14 +2064,14 @@ pub(crate) async fn run_codegen_envelope_turn(
                     "codegen envelope did not match schema and no repair retries are configured:\n{feedback}"
                 ));
             }
-            let _ = app.emit(
-                "ai:step",
-                json!({
-                    "role": "executor",
-                    "label": "codegen.envelope.retry",
-                    "status": "running",
-                    "attempt": 1,
-                }),
+            event_log::emit_ai_step(
+                &app,
+                &state.active_cycle,
+                "executor",
+                "codegen.envelope.retry",
+                "running",
+                None,
+                json!({ "attempt": 1 }),
             );
             let reprompt = format!(
                 "{framed}\n\nYour previous response did not match the codegen \
@@ -2084,12 +2092,14 @@ pub(crate) async fn run_codegen_envelope_turn(
             .await?;
             match codegen_envelope::parse_and_validate(&second.assistant) {
                 Ok(envelope) => {
-                    let _ = app.emit(
-                        "ai:step",
+                    event_log::emit_ai_step(
+                        &app,
+                        &state.active_cycle,
+                        "executor",
+                        "codegen.envelope.ok",
+                        "done",
+                        None,
                         json!({
-                            "role": "executor",
-                            "label": "codegen.envelope.ok",
-                            "status": "done",
                             "files": envelope.files.len(),
                             "repaired": true,
                         }),
@@ -2102,12 +2112,14 @@ pub(crate) async fn run_codegen_envelope_turn(
                 }
                 Err(err2) => {
                     let feedback2 = err2.to_feedback();
-                    let _ = app.emit(
-                        "ai:step",
+                    event_log::emit_ai_step(
+                        &app,
+                        &state.active_cycle,
+                        "executor",
+                        "codegen.envelope.violation",
+                        "failed",
+                        None,
                         json!({
-                            "role": "executor",
-                            "label": "codegen.envelope.violation",
-                            "status": "failed",
                             "attempt": 2,
                             "feedback": feedback2,
                         }),
