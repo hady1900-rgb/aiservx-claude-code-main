@@ -1543,11 +1543,17 @@ file), the gate:
 
 `detect_toolchain` probes sequentially with a 5 s timeout per probe:
 
-1. `bun --version` — used only if `bun.lock` exists in the project
-   root (avoids launching bun against non-bun projects). Invoked as
-   `bun x tsc --noEmit -p <scratch>`.
-2. `npx --version` **and** `node_modules/typescript` present in the
-   project — invoked as `npx --no-install tsc --noEmit -p <scratch>`.
+1. `bun --version` — used only if `bun.lock` / `bun.lockb` exists
+   in the project root (avoids launching bun against non-bun
+   projects). Invoked as `bun x tsc --noEmit -p <scratch>`.
+2. `npx` with a **workspace-local `tsc`** (P0.5). Accepts either
+   `node_modules/.bin/tsc[.cmd|.ps1|.exe]` (the canonical shim every
+   package manager drops) or the `node_modules/typescript/` package
+   dir as a fallback. The probe walks up to **5 ancestor
+   directories** from the project root so workspace-hoisted
+   toolchains (npm / Yarn / pnpm workspaces, pnpm's `.pnpm`
+   strategy, Yarn nohoist) resolve without extra configuration.
+   Invoked as `npx --no-install tsc --noEmit -p <scratch>`.
 3. Global `tsc --version` — invoked as `tsc --noEmit -p <scratch>`.
    Emits an `ai:step` warning because a global `tsc` can drift from
    the project's declared version.
