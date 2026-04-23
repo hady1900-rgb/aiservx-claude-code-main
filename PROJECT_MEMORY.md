@@ -2530,11 +2530,49 @@ PR-H; fixed together in PR-I.
   edit, direct API caller), the persisted setting silently won.
   After: `Some(v)` from the caller wins over the persisted value;
   `None` keeps the legacy behaviour (standalone
-  `execute_classified_run_cmd` entrypoint). Three regression
-  tests: `execute_autonomous_confirm_override_upgrades_safe_to_prompt`
-  (forces Safe → Prompt), `..._false_lets_safe_autorun` (doesn't
-  block AutoRun on Some(false)), `..._none_falls_back_to_settings`
-  (None → legacy path).
+  `execute_classified_run_cmd` entrypoint).
+
+- **P1 narrowing of the `autonomous_confirm` upgrade rule**
+  (`run_cmd_gate::decide`). Before P1 the rule upgraded **every**
+  `AutoRun` decision back to `Prompt` when `autonomous_confirm=true`
+  — including pure-read `SecurityClass::Safe` commands (`ls`,
+  `git status`, `cat README.md`, `node scripts/build.mjs`). The
+  real-pipeline observation run saw five `ai:confirm_request`
+  modals fire for a single envelope even with `warning_mode=allow`
+  **and** an allow-list configured; that was pure confirm fatigue
+  because the Settings field is named
+  `autonomous_confirm_IRREVERSIBLE` — it's only meant to gate
+  state-changing ops. After P1 the upgrade only fires when
+  `class != Safe`, so Safe commands always AutoRun. Regression
+  tests replaced: `decide_safe_autonomous_confirm_does_not_upgrade_to_prompt`,
+  `decide_safe_autonomous_confirm_stays_auto_run_across_warning_modes`,
+  `execute_autonomous_confirm_override_does_not_prompt_on_safe`,
+  `execute_autonomous_confirm_override_still_prompts_on_warning`,
+  `..._false_lets_safe_autorun`, `..._none_falls_back_to_settings`.
+
+- **P1 `safe.script_exec` regex covers TypeScript runners + PM prefixes.**
+  Before P1 the classifier regex only recognised bare-runner
+  invocations (`node script.js`, `bun foo.ts`, `python3 gen.py`, …).
+  Every `npx tsx src/main.ts`, `npx ts-node …`, `bunx tsx …`,
+  `pnpm exec tsx …`, `yarn tsx …`, `deno run …` fell through to
+  the `unknown` default and classified Warning, so the runtime
+  execute phase always fired a confirm modal even when the script
+  path was clearly project-local. After P1 the regex matches the
+  full set of modern JS/TS runners (`tsx`, `ts-node`) and their
+  PM-prefixed wrappers (`npx`, `bunx`, `bun x`, `pnpm exec`,
+  `pnpm dlx`, `yarn`, `yarn dlx`). `deno` picks up its `run` /
+  `test` subcommands via an optional group. Ten new safe-matrix
+  cases verify the expansion (`safe_matrix_passes`).
+
+- **P1 state scoping: cancel-token reset on `run_codegen_envelope` entry.**
+  `start_goal` already calls `state.cancelled.reset()` and
+  `state.goal_cancelled.reset()` at its top (`controller.rs:140`)
+  so a prior user-cancel doesn't bleed into the next goal; the
+  envelope path was missing the same hygiene. A user who cancelled
+  mid-envelope then immediately kicked off a new invocation would
+  see every sub-phase short-circuit with `cancelled: user` before
+  the planner even started. Reset is now symmetric across both
+  IPC entrypoints.
 
 - **Tautological test assertion fixed.** The original
   `assert!(!allow_list_matches(...) == false || true)` always
