@@ -486,9 +486,12 @@ emitter cannot grow `events` beyond 500 entries.
   events. The count header goes `500+` when at cap; if you need a
   larger bound add a constant and audit memory footprint, do not
   remove the cap.
-- **Single running goal at a time.** `AppState.goal_running` RAII
-  guard rejects concurrent `start_goal` calls. Don't try to parallelise
-  goals in the controller without rethinking trace / breaker state.
+- **Single running goal / envelope at a time.** `AppState.goal_running`
+  RAII guard rejects concurrent `start_goal` **and** `run_codegen_envelope`
+  calls. The two commands share the same flag, so they cannot interleave
+  either — calling `run_codegen_envelope` while a goal is running (or
+  vice-versa) is rejected immediately. Don't try to parallelise goals or
+  envelopes in the controller without rethinking trace / breaker state.
 - **Reviewer is optional but recommended.** Disabling it (in Settings)
   skips the `OK: / NEEDS_FIX:` path entirely — retries then become
   useless because they have no feedback to act on.
