@@ -44,6 +44,8 @@ const TIER2_ROLES: ReadonlySet<PipelineRole> = new Set<PipelineRole>([
 
 function roleLabel(role: PipelineRole): string {
   switch (role) {
+    case "executor":
+      return "Codegen envelope";
     case "guard":
       return "Dependency guard";
     case "compiler":
