@@ -231,10 +231,31 @@ pub fn decide(inputs: &PolicyInputs<'_>) -> Decision {
         base
     };
 
-    // `autonomous_confirm` upgrades any AutoRun back to Prompt so the
-    // user's explicit "I want to confirm irreversible ops" setting
-    // always wins over an allow-list or a Safe classification.
-    if inputs.autonomous_confirm && base == Decision::AutoRun {
+    // `autonomous_confirm` upgrades `AutoRun → Prompt` **only when
+    // the underlying classification is Warning or Dangerous** —
+    // i.e. the operation is potentially irreversible.
+    //
+    // The Settings flag is named `autonomous_confirm_irreversible`
+    // for a reason: it's meant to keep a human-in-the-loop on
+    // state-changing ops when the user has otherwise allowed them
+    // (via `warning_mode=allow` or an allow-list). A pure-read
+    // `Safe` command (`ls`, `cat README.md`, `git status`,
+    // `node scripts/build.mjs` on a project-local path) has nothing
+    // to be "irreversible" about, so gating it behind a confirm
+    // modal only produces confirm fatigue and defeats the
+    // autonomous mode's purpose.
+    //
+    // Before P1 this condition covered every `AutoRun`, including
+    // those produced by `SecurityClass::Safe`. That made
+    // `autonomous_confirm=true` effectively equivalent to
+    // `warning_mode=prompt` for every single command, so the real-
+    // pipeline observation saw five `ai:confirm_request` modals
+    // fire for a single envelope even with the allow-list and
+    // `warning_mode=allow` both configured.
+    if inputs.autonomous_confirm
+        && base == Decision::AutoRun
+        && inputs.class != SecurityClass::Safe
+    {
         Decision::Prompt
     } else {
         base
@@ -698,11 +719,33 @@ mod tests {
     }
 
     #[test]
-    fn decide_safe_autonomous_confirm_prompts() {
+    fn decide_safe_autonomous_confirm_does_not_upgrade_to_prompt() {
+        // P1: `autonomous_confirm` only upgrades `AutoRun → Prompt`
+        // when the command is state-changing (Warning/Dangerous).
+        // A Safe command (read-only) has nothing to be "irreversible"
+        // about, so the prompt-upgrade must not fire — otherwise
+        // autonomous mode is effectively `warning_mode=prompt` for
+        // every single command and the real-pipeline observation saw
+        // confirm fatigue (5 modals per envelope) because of it.
         assert_eq!(
             decide(&pi(SecurityClass::Safe, "prompt", "refuse", true, false)),
-            Decision::Prompt
+            Decision::AutoRun
         );
+    }
+
+    #[test]
+    fn decide_safe_autonomous_confirm_stays_auto_run_across_warning_modes() {
+        // Same invariant across every `warning_mode` the user might
+        // have configured — Safe never prompts regardless of how the
+        // Warning policy is set.
+        for mode in ["prompt", "allow", "block", "garbage"] {
+            assert_eq!(
+                decide(&pi(SecurityClass::Safe, mode, "refuse", true, false)),
+                Decision::AutoRun,
+                "Safe + autonomous_confirm=true must stay AutoRun for \
+                 warning_mode={mode}"
+            );
+        }
     }
 
     #[test]
@@ -1032,13 +1075,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_autonomous_confirm_override_upgrades_safe_to_prompt() {
-        // PR-I regression: `Some(true)` override must upgrade an
-        // otherwise AutoRun (Safe) command to Prompt, even when
-        // there is no AppState and the persisted setting defaults to
-        // false. With no UI available the prompt falls through to
-        // UserDenied — the key invariant is that we did NOT
-        // auto-execute.
+    async fn execute_autonomous_confirm_override_does_not_prompt_on_safe() {
+        // P1 semantic: `autonomous_confirm` only upgrades
+        // `AutoRun → Prompt` when the command is state-changing
+        // (Warning / Dangerous). A Safe command (read-only) has
+        // nothing to be "irreversible" about, so the per-request
+        // override **must not** gate a confirm modal in front of it.
+        //
+        // Before P1 this test encoded the opposite expectation —
+        // `Some(true)` override was expected to prompt every single
+        // `AutoRun`, including Safe. The real-pipeline observation
+        // exposed that as confirm fatigue (5 modals per envelope
+        // even with `warning_mode=allow` and an allow-list), so the
+        // decide() rule was narrowed in the same commit that updated
+        // this test.
         let r = execute_run_cmd(
             None,
             None,
@@ -1051,8 +1101,37 @@ mod tests {
         .unwrap();
         assert_eq!(
             r.decision,
+            Some(Decision::AutoRun),
+            "Safe + autonomous_confirm=true must stay AutoRun",
+        );
+        assert_eq!(
+            r.status,
+            ExecutionStatus::Executed,
+            "Safe + autonomous_confirm=true must actually run",
+        );
+        assert_eq!(r.exit_code, 0);
+    }
+
+    #[tokio::test]
+    async fn execute_autonomous_confirm_override_still_prompts_on_warning() {
+        // Companion to the test above: the override still fires for
+        // Warning commands. With no UI available the prompt falls
+        // through to UserDenied — the key invariant is that we did
+        // NOT auto-execute a state-changing command.
+        let r = execute_run_cmd(
+            None,
+            None,
+            ".",
+            "npm install foo",
+            None,
+            Some(true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            r.decision,
             Some(Decision::Prompt),
-            "per-request override must force Prompt for Safe cmds"
+            "Warning + autonomous_confirm=true must upgrade to Prompt",
         );
         assert_eq!(r.status, ExecutionStatus::UserDenied);
         assert_ne!(r.status, ExecutionStatus::Executed);

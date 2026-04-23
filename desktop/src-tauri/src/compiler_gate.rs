@@ -357,12 +357,20 @@ pub async fn detect_toolchain(project_dir: &Path) -> Option<ToolchainKind> {
 }
 
 /// True if a project-local (or workspace-local) TypeScript install
-/// is reachable from `project_dir`. Walks upward up to five levels
-/// so workspace hoisting (Yarn / pnpm / npm workspaces) is handled
-/// transparently.
+/// is reachable from `project_dir`. Checks `project_dir` itself plus
+/// up to **five ancestor directories** so workspace hoisting
+/// (Yarn / pnpm / npm workspaces) is handled transparently.
+///
+/// The loop runs six times total — one check for the start directory
+/// and five upward walks — which matches the "5 ancestors" figure
+/// documented in [`detect_toolchain`] and PROJECT_MEMORY.md. An
+/// earlier revision used `0..5`, which silently only walked four
+/// ancestors and would miss a `packages/scope/group/app/` layout
+/// even though the docs promised it should resolve (Devin Review on
+/// PR #7).
 fn has_local_tsc_install(project_dir: &Path) -> bool {
     let mut cursor: Option<&Path> = Some(project_dir);
-    for _ in 0..5 {
+    for _ in 0..6 {
         let Some(dir) = cursor else { return false };
         if has_tsc_in(dir) {
             return true;
@@ -868,27 +876,49 @@ mod tests {
     }
 
     #[test]
-    fn has_tsc_stops_walking_after_five_levels() {
-        // Very deeply-nested project: only the tempdir root has the
-        // hoisted shim. The probe is capped at 5 ancestors so a
-        // deeper nesting must not match — this keeps the probe O(1).
+    fn has_tsc_finds_shim_at_exactly_five_ancestors() {
+        // Layout: project_dir exactly five directories below the
+        // hoisted shim. The probe must find it because the documented
+        // and advertised depth is "5 ancestors".
+        let root = tempdir().unwrap();
+        let pkg = root
+            .path()
+            .join("a") // ancestor 5
+            .join("b") // ancestor 4
+            .join("c") // ancestor 3
+            .join("d") // ancestor 2
+            .join("e"); // ancestor 1 (parent)
+        std::fs::create_dir_all(&pkg).unwrap();
+        let hoisted_bin = root.path().join("node_modules").join(".bin");
+        std::fs::create_dir_all(&hoisted_bin).unwrap();
+        std::fs::write(hoisted_bin.join("tsc"), b"#!/bin/sh\n").unwrap();
+
+        assert!(
+            has_local_tsc_install(&pkg),
+            "shim at exactly 5 ancestors must resolve — this is the \
+             off-by-one Devin Review caught on PR #7"
+        );
+    }
+
+    #[test]
+    fn has_tsc_stops_walking_beyond_five_ancestors() {
+        // Layout: project_dir six directories below the hoisted shim.
+        // The probe is capped at 5 ancestors so the shim must not
+        // resolve — keeps the walk O(1) rather than O(depth).
         let root = tempdir().unwrap();
         let deep = root
             .path()
-            .join("a")
-            .join("b")
-            .join("c")
-            .join("d")
-            .join("e")
-            .join("f")
-            .join("g");
+            .join("a") // ancestor 6 — out of range
+            .join("b") // ancestor 5
+            .join("c") // ancestor 4
+            .join("d") // ancestor 3
+            .join("e") // ancestor 2
+            .join("f"); // ancestor 1 (parent)
         std::fs::create_dir_all(&deep).unwrap();
         let hoisted_bin = root.path().join("node_modules").join(".bin");
         std::fs::create_dir_all(&hoisted_bin).unwrap();
         std::fs::write(hoisted_bin.join("tsc"), b"#!/bin/sh\n").unwrap();
 
-        // The hoisted shim is 7 levels above `deep`; the probe should
-        // not find it.
         assert!(!has_local_tsc_install(&deep));
     }
 

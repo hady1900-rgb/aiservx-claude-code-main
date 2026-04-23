@@ -570,9 +570,31 @@ static SAFE_RULES: Lazy<Vec<(Regex, &'static str, &'static str)>> = Lazy::new(||
         // falling back to `safe.find`.
 
         // Direct script execution with a relative path.
+        //
+        // Matches the common "run a project-local script" shapes:
+        //
+        // - `node src/main.js`, `bun src/main.ts`,
+        //   `python3 scripts/build.py`, `ruby spec/foo.rb`.
+        // - `deno run src/main.ts`, `deno test src/main.ts` — the deno
+        //   subcommand is consumed by the optional group.
+        // - TypeScript runners that don't need a pre-compile step:
+        //   `tsx src/main.ts`, `ts-node src/main.ts`, and their
+        //   package-manager-prefixed forms (`npx tsx ...`,
+        //   `bunx tsx ...`, `bun x tsx ...`, `pnpm exec tsx ...`,
+        //   `yarn tsx ...`).
+        //
+        // Before P1 the rule only covered the bare-runner case
+        // (`node src/main.js` etc.), so every `npx tsx src/main.ts`
+        // fell through to the `unknown` default and the UI prompted
+        // with a misleading "unknown command shape" warning on every
+        // post-autoinstall run. `script_exec` is Safe because the
+        // target path is sandbox-relative and the runner itself
+        // doesn't modify the filesystem outside the script's own
+        // side-effects (those are the user's responsibility, same
+        // policy as for `node`).
         (
             Regex::new(
-                r"^\s*(node|bun|python3?|ruby|deno)\s+\.{0,2}/?[\w./-]+\.(js|ts|mjs|cjs|py|rb|tsx|jsx)\s*.*$",
+                r"^\s*(?:(?:npx|bunx|pnpm\s+exec|pnpm\s+dlx|yarn\s+dlx|yarn|bun\s+x)\s+)?(?:node|bun|python3?|ruby|deno(?:\s+(?:run|test))?|tsx|ts-node)\s+\.{0,2}/?[\w./-]+\.(?:js|ts|mjs|cjs|py|rb|tsx|jsx)\s*.*$",
             )
             .unwrap(),
             "safe.script_exec",
@@ -647,6 +669,19 @@ mod tests {
             "node scripts/build.mjs",
             "python3 scripts/gen.py",
             "bun scripts/tool.ts",
+            // P1: TypeScript runners + package-manager-prefixed
+            // runners that the pre-P1 script_exec rule missed. See
+            // the rule comment in RULES for context.
+            "npx tsx src/main.ts",
+            "npx ts-node src/main.ts",
+            "bunx tsx src/main.ts",
+            "bun x tsx src/main.ts",
+            "pnpm exec tsx src/main.ts",
+            "yarn tsx src/main.ts",
+            "tsx src/main.ts",
+            "ts-node src/main.ts",
+            "deno run src/main.ts",
+            "deno test src/main.ts",
             "npm ls",
             "pnpm list",
             "bun pm ls",

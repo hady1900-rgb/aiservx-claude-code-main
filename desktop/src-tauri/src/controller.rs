@@ -1353,6 +1353,21 @@ pub async fn run_codegen_envelope(
     }
     let _envelope_running_guard = EnvelopeRunningGuard(&state);
 
+    // Per-turn state scoping: re-arm both cancel tokens so a prior
+    // envelope's user-cancel does not bleed into the next
+    // invocation. `start_goal` does the same (controller.rs:140) for
+    // exactly the same reason — two IPC entrypoints, one shared
+    // `AppState`. Without this reset, a user who pressed Cancel then
+    // immediately kicked off a new envelope would see every
+    // sub-phase short-circuit with `cancelled: user` before the
+    // pipeline even reached the planner.
+    //
+    // Safe to reset unconditionally: we already hold the
+    // `goal_running` guard above, so no other envelope or goal run
+    // can be awaiting these tokens at this point.
+    state.cancelled.reset();
+    state.goal_cancelled.reset();
+
     // One `turn_id` per invocation; threaded into every cycle so the
     // UI / tracing layer can collate events from the same envelope
     // request across retries. See `event_log::CycleCtx` for the full
