@@ -521,7 +521,27 @@ emitter cannot grow `events` beyond 500 entries.
   emits through `event_log::emit_ai_step`. When no cycle is active
   (legacy paths, pre-loop emits), the helper falls back to
   `emit_bare` so the event still reaches the UI — just without
-  correlation.
+  correlation. **All locks on this slot** (envelope-running `Drop`
+  guard, per-iteration install, `emit_ai_step` lookup) use
+  `unwrap_or_else(|p| p.into_inner())` so a poisoned lock does not
+  silently desync the slot from `emit_ai_step` (which would leave a
+  stale `Terminal` `CycleCtx` in place and cause every subsequent
+  event to be dropped as post-terminal).
+- **Retry event `attempt` field (P0-B).** `dependency.retry`,
+  `compiler.retry`, and `runtime.retry` emits attach
+  `attempt = attempt + 1` in their extra payload — this is the
+  forward-looking next-attempt index the UI chip
+  (`TaskPanel.tsx:331-334`) renders as "· attempt N". The correlation
+  layer's default is the raw 0-indexed loop counter, but caller-wins
+  semantics in `event_log::merge_correlation` let us override it for
+  these three retry events. See PR #5 Devin Review finding #1.
+- **`run_cmd_gate` / `autoinstall` emits are correlated (P0-B).**
+  Both modules now route through `event_log::emit_ai_step`. Side
+  effect: `run_cmd.*` events previously had the wrong shape
+  (`{role, event, status, payload}` with detail fields nested under
+  `payload`) that did **not** match the frontend's `PipelineStepEvent`
+  type. The new shape matches the type — `run_cmd.*` events render
+  correctly in the tiered pipeline UI for the first time.
 - **Reviewer is optional but recommended.** Disabling it (in Settings)
   skips the `OK: / NEEDS_FIX:` path entirely — retries then become
   useless because they have no feedback to act on.

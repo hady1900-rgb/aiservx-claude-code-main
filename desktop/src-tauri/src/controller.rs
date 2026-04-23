@@ -1153,6 +1153,7 @@ pub struct AppliedEnvelope {
 /// `fs_ops::resolve` is recorded under `failed` with the reason.
 pub fn apply_codegen_envelope(
     app: &AppHandle,
+    state: &AppState,
     project_dir: &str,
     envelope: &CodegenEnvelope,
 ) -> AppliedEnvelope {
@@ -1166,12 +1167,14 @@ pub fn apply_codegen_envelope(
             content.clone(),
         ) {
             Ok(diff) => {
-                let _ = app.emit(
-                    "ai:step",
+                event_log::emit_ai_step(
+                    app,
+                    &state.active_cycle,
+                    "executor",
+                    "codegen.envelope.write",
+                    "done",
+                    Some("apply"),
                     json!({
-                        "role": "executor",
-                        "label": "codegen.envelope.write",
-                        "status": "done",
                         "path": path,
                         "bytes": content.len(),
                     }),
@@ -1183,12 +1186,14 @@ pub fn apply_codegen_envelope(
                 });
             }
             Err(e) => {
-                let _ = app.emit(
-                    "ai:step",
+                event_log::emit_ai_step(
+                    app,
+                    &state.active_cycle,
+                    "executor",
+                    "codegen.envelope.write",
+                    "failed",
+                    Some("apply"),
                     json!({
-                        "role": "executor",
-                        "label": "codegen.envelope.write",
-                        "status": "failed",
                         "path": path,
                         "reason": e,
                     }),
@@ -1199,12 +1204,14 @@ pub fn apply_codegen_envelope(
     }
 
     let status = if failed.is_empty() { "done" } else { "failed" };
-    let _ = app.emit(
-        "ai:step",
+    event_log::emit_ai_step(
+        app,
+        &state.active_cycle,
+        "executor",
+        "codegen.envelope.applied",
+        status,
+        Some("apply"),
         json!({
-            "role": "executor",
-            "label": "codegen.envelope.applied",
-            "status": status,
             "files": applied.len(),
             "failed": failed.len(),
             "run_cmd": envelope.run_cmd,
@@ -1322,13 +1329,26 @@ pub async fn run_codegen_envelope(
     // (early return, panic, error). Also clears the active-cycle slot
     // so a panic or early-return cannot leave a stale `CycleCtx` in
     // `AppState` that the next envelope run would inherit.
+    //
+    // We **must** recover from poison on `active_cycle` — `emit_ai_step`
+    // already recovers (`event_log::emit_ai_step` uses
+    // `unwrap_or_else(|p| p.into_inner())`), so if we silently skipped
+    // a poisoned lock here a crashed run's stale `Terminal` `CycleCtx`
+    // would linger. The next envelope's `active_cycle = Some(new)` at
+    // the top of the retry loop would ALSO silently skip (same
+    // pattern), and `emit_ai_step` would then drop every pipeline
+    // event as post-terminal. Matching the recovery pattern keeps the
+    // two call sites symmetric and keeps the pipeline emitting.
     struct EnvelopeRunningGuard<'a>(&'a AppState);
     impl<'a> Drop for EnvelopeRunningGuard<'a> {
         fn drop(&mut self) {
             *self.0.lock_goal_running() = false;
-            if let Ok(mut slot) = self.0.active_cycle.lock() {
-                *slot = None;
-            }
+            let mut slot = self
+                .0
+                .active_cycle
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *slot = None;
         }
     }
     let _envelope_running_guard = EnvelopeRunningGuard(&state);
@@ -1389,7 +1409,17 @@ pub async fn run_codegen_envelope(
         // `event_log::emit_ai_step` without signature churn.
         let cycle = std::sync::Arc::new(event_log::CycleCtx::new(turn_id.clone(), attempt));
         cycle.transition(CycleState::Planning);
-        if let Ok(mut slot) = state.active_cycle.lock() {
+        // Recover from poison — see `EnvelopeRunningGuard::drop` for
+        // the full rationale. Silently skipping installation of a new
+        // cycle on a poisoned lock would desync this slot from
+        // `emit_ai_step`, which recovers from poison and would read
+        // the previous cycle's `Terminal` state, silently dropping
+        // every event.
+        {
+            let mut slot = state
+                .active_cycle
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             *slot = Some(cycle.clone());
         }
 
@@ -1555,6 +1585,12 @@ pub async fn run_codegen_envelope(
                         "running",
                         Some("guard"),
                         json!({
+                            // `attempt` here is the forward-looking next-attempt
+                            // index the UI chip renders (`TaskPanel.tsx` shows
+                            // "· attempt N" on any N > 0). Set via caller-wins
+                            // semantics over the correlation layer's raw 0-indexed
+                            // loop counter — see `event_log::merge_correlation`.
+                            "attempt": attempt + 1,
                             "next_attempt": attempt + 1,
                             "max_attempts": max_attempts,
                             "autoinstall_reason": retry_reason,
@@ -1728,6 +1764,8 @@ pub async fn run_codegen_envelope(
                             "running",
                             Some("compiler"),
                             json!({
+                                // Forward-looking next-attempt; see dependency.retry.
+                                "attempt": attempt + 1,
                                 "next_attempt": attempt + 1,
                                 "max_attempts": max_attempts,
                             }),
@@ -1746,7 +1784,7 @@ pub async fn run_codegen_envelope(
             continue;
         };
 
-        let mut result = apply_codegen_envelope(&app, &project_dir, &envelope);
+        let mut result = apply_codegen_envelope(&app, &state, &project_dir, &envelope);
         if !result.failed.is_empty() {
             let summary = result
                 .failed
@@ -1970,6 +2008,8 @@ pub async fn run_codegen_envelope(
                     "running",
                     Some("runtime"),
                     json!({
+                        // Forward-looking next-attempt; see dependency.retry.
+                        "attempt": attempt + 1,
                         "next_attempt": attempt + 1,
                         "max_attempts": max_attempts,
                     }),
